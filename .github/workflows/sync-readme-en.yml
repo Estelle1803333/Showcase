@@ -1,0 +1,107 @@
+name: Sync English README from Chinese
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "README.zh-CN.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-readme-en:
+    # Avoid infinite loop on bot commits
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check API key availability
+        id: check_key
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "OPENAI_API_KEY secret is not configured; skipping auto-translation."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Translate README.zh-CN.md -> README.md
+        if: steps.check_key.outputs.enabled == 'true'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL || 'https://openrouter.ai/api/v1' }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL || 'deepseek/deepseek-chat' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from pathlib import Path
+
+          zh = Path("README.zh-CN.md").read_text(encoding="utf-8")
+          en_prev = Path("README.md").read_text(encoding="utf-8") if Path("README.md").exists() else ""
+
+          system_prompt = (
+              "You are a bilingual product & recruiting editor. "
+              "Translate the Chinese Markdown document README.zh-CN.md into natural, idiomatic English for README.md.\n"
+              "Rules:\n"
+              "1. Preserve Markdown structure, headings, code blocks, links, badges, and contact details faithfully.\n"
+              "2. Keep the top language switcher as: `English | [简体中文](./README.zh-CN.md)`.\n"
+              "3. Translate the Sample Candidate Brief into natural English as well.\n"
+              "4. Do NOT use em-dashes (—) or double dashes (--) in prose; use commas, colons, or semicolons instead.\n"
+              "5. Preserve any unchanged phrasing from the previous README.md where meaning did not change.\n"
+              "6. Output ONLY the final Markdown content of README.md with no surrounding code fences or commentary."
+          )
+
+          user_prompt = (
+              "=== UPDATED README.zh-CN.md ===\n"
+              f"{zh}\n\n"
+              "=== PREVIOUS README.md (for terminology consistency) ===\n"
+              f"{en_prev}\n"
+          )
+
+          base_url = os.environ["OPENAI_BASE_URL"].rstrip("/")
+          payload = {
+              "model": os.environ["OPENAI_MODEL"],
+              "temperature": 0.2,
+              "messages": [
+                  {"role": "system", "content": system_prompt},
+                  {"role": "user", "content": user_prompt},
+              ],
+          }
+          req = urllib.request.Request(
+              f"{base_url}/chat/completions",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}",
+                  "Content-Type": "application/json",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=120) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          content = data["choices"][0]["message"]["content"].strip() + "\n"
+          Path("README.md").write_text(content, encoding="utf-8")
+          PY
+
+      - name: Commit updated README.md if changed
+        if: steps.check_key.outputs.enabled == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet README.md; then
+            echo "README.md is already up to date."
+            exit 0
+          fi
+          git add README.md
+          git commit -m "docs: auto-sync README.md from README.zh-CN.md"
+          git push
